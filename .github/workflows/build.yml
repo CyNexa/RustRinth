@@ -1,0 +1,76 @@
+name: Build and test
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            binary: target/release/rustrinth.exe
+          - os: ubuntu-24.04
+            binary: target/release/rustrinth
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux development libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libx11-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev libegl1-mesa-dev
+      - name: Locate Windows resource compiler
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $rc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\rc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$rc) { throw "Install the Windows SDK" }
+          $rc.DirectoryName >> $env:GITHUB_PATH
+      - run: rustup update stable --no-self-update
+      - run: rustup default stable
+      - run: rustup component add clippy
+      - run: cargo clippy --release --locked --all-targets -- -D warnings
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - name: Check Windows product version
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ((Get-Item target/release/rustrinth.exe).VersionInfo.ProductVersion -ne $version) { throw "Bad product version" }
+      - run: cargo run --release --locked --example package -- ${{ matrix.binary }}
+      - name: Verify Windows package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $zip = Get-Item dist/*.zip
+          $checksum = (Get-Content "$($zip.FullName).sha256").Split(' ')[0]
+          if ((Get-FileHash $zip.FullName).Hash -ne $checksum) { throw "Archive checksum mismatch" }
+          Expand-Archive $zip.FullName -DestinationPath "$env:RUNNER_TEMP/check"
+          $exe = Get-Item "$env:RUNNER_TEMP/check/*/rustrinth.exe"
+          if ((Get-FileHash $exe.FullName).Hash -ne (Get-FileHash target/release/rustrinth.exe).Hash) { throw "Executable mismatch" }
+      - name: Verify Linux package
+        if: runner.os == 'Linux'
+        working-directory: dist
+        run: |
+          sha256sum -c *.sha256
+          tar -xzf *.tar.gz
+          test -x RustRinth-*/rustrinth
+          cmp RustRinth-*/rustrinth ../target/release/rustrinth
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RustRinth-${{ runner.os }}-x86_64
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
